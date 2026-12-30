@@ -4102,11 +4102,32 @@
       var LEGACY_KEY = 'silsilah-keluarga-v1';
       var APP_KEY = 'paguyuban-app-v2';
       var FB_CFG_KEY = 'paguyuban-firebase-config-v1';
+      var DB_PROVIDER_KEY = 'paguyuban-db-provider-v1';
+      var SUPA_CFG_KEY = 'paguyuban-supabase-config-v1';
       var SESSION_KEY = 'paguyuban-session-v2';
+      // OPSIONAL: konfigurasi Supabase permanen (isi { url, anonKey } untuk default).
+      var DEFAULT_SUPABASE_CONFIG = null;
+      var SUPA = { enabled: false, client: null, cfg: null, status: 'local', msg: 'Mode Lokal' };
       var DEFAULT_PAGUYUBAN_NAME = 'PAGUYUBAN KELUARGA EYANG KROMOREDJO';
+
+      function loadDbProvider() {
+        try {
+          var provider = String(localStorage.getItem(DB_PROVIDER_KEY) || 'firebase').toLowerCase();
+          return provider === 'supabase' ? 'supabase' : 'firebase';
+        } catch (e) {
+          return 'firebase';
+        }
+      }
+
+      function saveDbProvider(provider) {
+        var value = provider === 'supabase' ? 'supabase' : 'firebase';
+        try { localStorage.setItem(DB_PROVIDER_KEY, value); } catch (e) {}
+        return value;
+      }
+
       // Stempel build — WAJIB diubah setiap rilis agar mudah dibedakan di layar
       // login (format: 'YYYY-MM-DD HH:mm').
-      var APP_BUILD = '2026-12-27 11:00';
+      var APP_BUILD = '2026-12-30 15:35';
 
       var $ = function (s) { return document.querySelector(s); };
       var $$ = function (s) { return document.querySelectorAll(s); };
@@ -4760,6 +4781,28 @@
           }
         } catch (e) { }
         return null;
+      }
+
+      function loadSupaConfig() {
+        if (DEFAULT_SUPABASE_CONFIG && DEFAULT_SUPABASE_CONFIG.url && DEFAULT_SUPABASE_CONFIG.anonKey) {
+          return { enabled: true, url: DEFAULT_SUPABASE_CONFIG.url, anonKey: DEFAULT_SUPABASE_CONFIG.anonKey };
+        }
+        try {
+          var raw = localStorage.getItem(SUPA_CFG_KEY);
+          if (raw) {
+            var parsed = JSON.parse(raw);
+            if (parsed && parsed.url && parsed.anonKey) {
+              return { enabled: true, url: parsed.url, anonKey: parsed.anonKey };
+            }
+          }
+        } catch (e) { }
+        return null;
+      }
+
+      function updateSupaStatus() {
+        var cls = 'sync-pill' + (SUPA.status === 'cloud' ? ' cloud' : SUPA.status === 'error' ? ' err' : '');
+        var el = $('#supaStatusPill');
+        if (el) { el.className = cls; el.innerHTML = '<span class="sync-dot"></span> ' + esc(SUPA.msg); }
       }
 
       function updateSyncPills() {
@@ -5880,6 +5923,709 @@
           });
       }
 
+      // FASE MIGRASI: fondasi client Supabase. Belum menangani data — hanya
+      // menyiapkan client Auth/REST dan mengetes jangkauan server.
+      function connectSupabase(savedEntry) {
+        if (!savedEntry || !savedEntry.url || !savedEntry.anonKey) {
+          SUPA.enabled = false;
+          SUPA.client = null;
+          SUPA.cfg = null;
+          SUPA.status = 'local';
+          SUPA.msg = 'Mode Lokal';
+          updateSupaStatus();
+          return Promise.resolve(false);
+        }
+        SUPA.cfg = savedEntry;
+        SUPA.enabled = true;
+        SUPA.status = 'connecting';
+        SUPA.msg = 'Menghubungkan Supabase...';
+        updateSupaStatus();
+        return loadScriptOnce('https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.90.0/dist/umd/supabase.js')
+          .then(function () {
+            if (!window.supabase || !window.supabase.createClient) throw new Error('SDK Supabase tidak tersedia.');
+            if (!SUPA.client) {
+              SUPA.client = window.supabase.createClient(savedEntry.url, savedEntry.anonKey, {
+                auth: { persistSession: true, autoRefreshToken: true, detectSessionInUrl: false }
+              });
+              SUPA.client.auth.onAuthStateChange(function (event, session) {
+                if (event === 'SIGNED_OUT' && currentUser && useSupaAuth()) logout();
+              });
+            }
+            // Tes jangkauan REST. RLS menolak anon → tetap berarti server terjangkau.
+            return SUPA.client.from('pkek_settings').select('id').limit(1).then(function (res) {
+              if (res && res.error) {
+                var m = String(res.error.message || '');
+                if (/fetch|network|ECONN|timed?\s*out|Failed to fetch/i.test(m)) throw res.error;
+                SUPA.status = 'cloud';
+                SUPA.msg = 'Supabase Terjangkau (login diperlukan)';
+              } else {
+                SUPA.status = 'cloud';
+                SUPA.msg = 'Supabase Aktif';
+              }
+              updateSupaStatus();
+              if (loadDbProvider() === 'supabase') { restoreSupaSession(); }
+              return true;
+            });
+          })
+          .catch(function (err) {
+            SUPA.status = 'error';
+            SUPA.msg = 'Supabase Offline';
+            updateSupaStatus();
+            console.warn('Supabase init failed:', err);
+            return false;
+          });
+      }
+
+      /* ---------- Supabase Auth (Fase migrasi) ---------- */
+      // Email internal WAJIB sama dengan authEmailForUsername() di Edge
+      // Function provision-user: "u-" + sha256("pkek-login:"+username.lower)
+      // hex 62 char + "@pkek.paguyuban".
+      function useSupaAuth() {
+        return loadDbProvider() === 'supabase' && SUPA.enabled && !!SUPA.client;
+      }
+      function supaAuthEmailFor(username) {
+        return 'u-' + sha256('pkek-login:' + String(username || '').trim().toLowerCase()).slice(0, 62) + '@pkek.paguyuban';
+      }
+      function supaProfileToUser(p) {
+        return {
+          id: String(p.id || ''), username: String(p.username || ''),
+          nama: String(p.display_name || p.username || ''), role: String(p.role || 'member'),
+          active: p.active !== false, silsilahId: String(p.person_id || ''),
+          passwordChangeRequired: p.password_change_required === true,
+          memberDefaultPasswordVersion: p.member_default_password_version,
+          supaProfile: true
+        };
+      }
+      // Samakan field otoritatif Supabase ke objek user lokal (bila ada) lalu
+      // kembalikan user yang dipakai currentUser.
+      function supaResolveUser(prof) {
+        var username = String(prof.username || '').toLowerCase();
+        var lu = (APP.users || []).find(function (x) { return x.username && x.username.toLowerCase() === username; });
+        var u;
+        if (lu) {
+          u = lu;
+          u.role = prof.role || u.role;
+          u.active = prof.active !== false;
+          u.silsilahId = prof.person_id || u.silsilahId || '';
+          u.passwordChangeRequired = prof.password_change_required === true;
+          u.memberDefaultPasswordVersion = prof.member_default_password_version;
+          u.supaProfile = true;
+        } else {
+          u = supaProfileToUser(prof);
+          APP.users = APP.users || [];
+          APP.users.push(u);
+          saveLocalOnly();
+        }
+        return u;
+      }
+      function supaFetchMyProfile() {
+        var authUser = SUPA.client && SUPA.client.auth && SUPA.client.auth.currentUser;
+        // getSession lebih andal daripada currentUser (session bisa baru dipulihkan).
+        return SUPA.client.auth.getSession().then(function (r) {
+          var s = r && r.data && r.data.session;
+          if (!s || !s.user) return null;
+          return SUPA.client.from('pkek_users').select('*').eq('auth_user_id', s.user.id).maybeSingle().then(function (pr) {
+            if (pr.error) throw pr.error;
+            return pr.data || null;
+          });
+        });
+      }
+      function supaEnterApp(u) {
+        localAuthBypass = false;
+        currentUser = u;
+        try { sessionStorage.setItem(SESSION_KEY, u.id); } catch (e) { }
+        auditLoginOk(u);
+        showAuthOrApp();
+        // Tarik data terbaru dari Supabase di latar belakang, lalu render ulang.
+        supaPullAll().then(function (ok) {
+          if (ok && currentUser) { var pg = activePage; navigate(pg); }
+        }).catch(function (err) { console.warn('Supabase pull gagal:', err); });
+      }
+      function restoreSupaSession() {
+        if (!useSupaAuth()) return Promise.resolve(false);
+        return supaFetchMyProfile().then(function (prof) {
+          if (!prof) return false;
+          if (prof.active === false) { try { SUPA.client.auth.signOut(); } catch (e) { } return false; }
+          var u = supaResolveUser(prof);
+          var silReady = !!(APP.silsilah && APP.silsilah.people && APP.silsilah.people.length);
+          var isPriv = u.role === 'admin' || u.role === 'superadmin';
+          if (!isPriv && !canLogin(u) && silReady) {
+            try { SUPA.client.auth.signOut(); } catch (e) { }
+            return false;
+          }
+          supaEnterApp(u);
+          return true;
+        }).catch(function (err) { console.warn('Gagal memulihkan sesi Supabase:', err); return false; });
+      }
+      function supaLoginAttempt(un, password, fail, ok) {
+        var email = supaAuthEmailFor(un);
+        SUPA.client.auth.signInWithPassword({ email: email, password: password || '' }).then(function (res) {
+          var authUser = res && res.data && res.data.user;
+          if (!authUser) return fail('Login Supabase gagal. Coba lagi.');
+          return SUPA.client.from('pkek_users').select('*').eq('auth_user_id', authUser.id).maybeSingle().then(function (pr) {
+            if (pr.error) throw pr.error;
+            if (!pr.data) {
+              try { SUPA.client.auth.signOut(); } catch (e) { }
+              return fail('Akun belum diprovisioning di Supabase. Hubungi Super Admin.');
+            }
+            var prof = pr.data;
+            if (prof.active === false) {
+              try { SUPA.client.auth.signOut(); } catch (e) { }
+              return fail('Akun nonaktif. Hubungi Super Admin.');
+            }
+            var u = supaResolveUser(prof);
+            var silReady = !!(APP.silsilah && APP.silsilah.people && APP.silsilah.people.length);
+            var isPriv = u.role === 'admin' || u.role === 'superadmin';
+            if (!isPriv && !canLogin(u) && silReady) {
+              try { SUPA.client.auth.signOut(); } catch (e) { }
+              return fail('Akun belum diizinkan, belum ditautkan ke orang yang masih hidup, atau pemilik akun sudah wafat.');
+            }
+            loginOk(un);
+            supaEnterApp(u);
+            return ok();
+          });
+        }).catch(function (err) {
+          var msg = String((err && err.message) || '');
+          if (/invalid login credentials/i.test(msg)) return fail('Password salah.');
+          if (/email not confirmed/i.test(msg)) return fail('Akun Supabase belum terkonfirmasi emailnya. Hubungi Super Admin.');
+          if (/rate limit/i.test(msg)) return fail('Terlalu banyak percobaan. Coba lagi nanti.');
+          console.warn('Supabase Auth login gagal:', err);
+          return fail('Login gagal. Periksa koneksi internet lalu coba lagi.');
+        });
+      }
+
+      /* ---------- Import data APP → Supabase (sekali jalan, Fase 3a) ---------- */
+      function supaDate(v) {
+        var s = String(v || '').slice(0, 10);
+        return /^\d{4}-\d{2}-\d{2}$/.test(s) ? s : null;
+      }
+      function supaYm(v) {
+        var s = String(v || '').slice(0, 7);
+        return /^\d{4}-(0[1-9]|1[0-2])$/.test(s) ? s : null;
+      }
+      function supaNum(v) {
+        var n = Number(v);
+        return isFinite(n) ? n : 0;
+      }
+      function supaStrip(o, keys) {
+        var c = Object.assign({}, o || {});
+        keys.forEach(function (k) { delete c[k]; });
+        return c;
+      }
+      function supaProofJson(b) {
+        if (!b || typeof b !== 'object') return null;
+        var c = Object.assign({}, b);
+        delete c.img; // dataURL fallback jangan disimpan ke jsonb (terlalu besar)
+        return c;
+      }
+      /* ---------- Mesin sinkronisasi Supabase (import / push / pull) ---------- */
+      var SUPA_SYNC = { myUserId: undefined, inflight: [] };
+
+      async function supaEnsureMyUserId() {
+        if (SUPA_SYNC.myUserId !== undefined) return SUPA_SYNC.myUserId;
+        var p = await supaFetchMyProfile();
+        SUPA_SYNC.myUserId = p && p.id ? String(p.id) : null;
+        return SUPA_SYNC.myUserId;
+      }
+      function supaCtx() {
+        // Himpunan ID yang valid — referensi FK di luar himpunan di-null-kan
+        // agar tidak menggagalkan tulisan.
+        var personIdSet = {}, memberIdSet = {};
+        (S.people || []).forEach(function (p) { if (p && p.id) personIdSet[p.id] = 1; });
+        (APP.anggota || []).forEach(function (a) { if (a && a.id) memberIdSet[a.id] = 1; });
+        return {
+          refPerson: function (id) { return id && personIdSet[id] ? id : null; },
+          refMember: function (id) { return id && memberIdSet[id] ? id : null; },
+          myUserId: SUPA_SYNC.myUserId || null
+        };
+      }
+
+      // Baris untuk satu tabel — sumber tunggal untuk import, push, dan acuan pull.
+      function supaRowsFor(table, ctx) {
+        switch (table) {
+          case 'pkek_settings':
+            return [{ id: 1, data: APP.settings || {}, updated_at: new Date().toISOString() }];
+          case 'pkek_people':
+            return (S.people || []).map(function (p) {
+              return {
+                id: p.id, name: p.nama || '', nickname: p.namaPanggilan || '', gender: p.gender || '',
+                birth_date: supaDate(p.lahir), death_date: supaDate(p.wafat),
+                father_id: ctx.refPerson(p.ayahId), mother_id: ctx.refPerson(p.ibuId),
+                child_order: parseInt(p.anakKe, 10) || null,
+                occupation: p.pekerjaan || '', address: p.alamat || '', notes: p.catatan || '',
+                is_founder: !!p.isFounder, is_adopted: !!p.isAdopted,
+                is_deceased: !!(p.meninggal || p.wafat),
+                extra: supaStrip(p, ['id', 'nama', 'namaPanggilan', 'gender', 'lahir', 'wafat', 'meninggal', 'ayahId', 'ibuId', 'anakKe', 'pekerjaan', 'alamat', 'catatan', 'isFounder', 'isAdopted'])
+              };
+            });
+          case 'pkek_marriages':
+            return (S.marriages || []).map(function (m) {
+              return { id: m.id, person_a_id: m.a || '', person_b_id: m.b || '', status: m.status || '', extra: supaStrip(m, ['id', 'a', 'b', 'status']) };
+            });
+          case 'pkek_members':
+            return (APP.anggota || []).map(function (a) {
+              return {
+                id: a.id, name: a.nama || '', person_id: ctx.refPerson(a.silsilahId),
+                phone: a.telepon || '', address: a.alamat || '',
+                joined_on: supaDate(a.tglGabung), dues_agreed: !!a.setujuIuran, active: a.aktif !== false,
+                extra: supaStrip(a, ['id', 'nama', 'silsilahId', 'telepon', 'alamat', 'tglGabung', 'setujuIuran', 'aktif'])
+              };
+            });
+          case 'pkek_rules':
+            return (APP.aturan || []).map(function (r) {
+              return {
+                id: r.id, article: r.pasal || '', title: r.judul || '', content: r.isi || '',
+                effective_on: supaDate(r.tanggal), active: r.aktif !== false,
+                extra: supaStrip(r, ['id', 'pasal', 'judul', 'isi', 'tanggal', 'aktif'])
+              };
+            });
+          case 'pkek_dues_payments':
+            return (APP.iuranPayments || []).map(function (p) {
+              return {
+                id: p.id, member_id: ctx.refMember(p.anggotaId) || '', period: supaYm(p.periode) || '',
+                paid: !!p.iuranPaid, total_amount: supaNum(p.iuranNominal),
+                cash_amount: supaNum(p.kasNominal), social_fund_amount: supaNum(p.dansosNominal),
+                paid_on: supaDate(p.tglBayar), note: p.catatan || '',
+                extra: supaStrip(p, ['id', 'anggotaId', 'periode', 'iuranPaid', 'iuranNominal', 'kasNominal', 'dansosNominal', 'tglBayar', 'catatan'])
+              };
+            }).filter(function (r) { return r.period && r.member_id; });
+          case 'pkek_cash_expenses':
+            return (APP.kasPengeluaran || []).map(function (k) {
+              var cancelled = !!(k.dibatalkan || k.cancelled || k.status === 'dibatalkan');
+              return {
+                id: k.id, expense_date: supaDate(k.tanggal), amount: supaNum(k.nominal),
+                category: k.kategori || '', description: k.keterangan || '', cancelled: cancelled,
+                cancelled_by: null, cancelled_at: k.dibatalkanPada || k.cancelledAt || null,
+                extra: supaStrip(k, ['id', 'tanggal', 'nominal', 'keterangan', 'kategori', 'dibatalkan', 'dibatalkanOleh', 'dibatalkanPada', 'cancelled', 'cancelledAt'])
+              };
+            });
+          case 'pkek_financial_transactions':
+            return (APP.financialTransactions || []).map(function (t) {
+              var cancelled = !!(t.dibatalkan || t.cancelled || t.status === 'dibatalkan');
+              return {
+                id: t.id, transaction_date: supaDate(t.tanggal), kind: t.jenis || '',
+                category: t.kategori || '', fund_source: t.dana || '', amount: supaNum(t.nominal),
+                description: t.keterangan || '', proof: supaProofJson(t.bukti), cancelled: cancelled,
+                cancelled_by: null, cancelled_at: t.dibatalkanPada || t.cancelledAt || null,
+                history: Array.isArray(t.riwayat) ? t.riwayat : [],
+                extra: supaStrip(t, ['id', 'tanggal', 'jenis', 'kategori', 'dana', 'nominal', 'keterangan', 'bukti', 'dibatalkan', 'dibatalkanOleh', 'dibatalkanPada', 'cancelled', 'cancelledAt', 'riwayat'])
+              };
+            });
+          case 'pkek_events':
+            return (APP.kegiatanTriwulan || []).map(function (k) {
+              return {
+                id: k.id, program_year: parseInt(k.tahun, 10) || null, quarter: parseInt(k.triwulan, 10) || 0,
+                name: k.nama || '', event_date: supaDate(k.tanggal), status: k.status || 'perencanaan',
+                data: k, extra: {}
+              };
+            });
+          case 'pkek_anjangsana':
+            return (APP.anjangsana || []).map(function (k) {
+              return {
+                id: k.id, name: k.nama || '', visit_date: supaDate(k.tanggal),
+                location: k.lokasi || '', status: k.status || 'draft', data: k, extra: {}
+              };
+            });
+          case 'pkek_arisan': {
+            var ar = APP.arisan || {};
+            return [{
+              id: 1, contribution_amount: supaNum(ar.besaran), number_of_months: parseInt(ar.jumlahBulan, 10) || 0,
+              start_period: supaYm(ar.mulaiBulan), drawn: !!ar.drawn,
+              drawn_at: ar.drawnAt || null, drawn_by: null, updated_at: new Date().toISOString(),
+              extra: supaStrip(ar, ['besaran', 'jumlahBulan', 'mulaiBulan', 'drawn', 'drawnAt', 'drawnBy', 'participants', 'schedule', 'changeLog'])
+            }];
+          }
+          case 'pkek_arisan_participants':
+            return ((APP.arisan && APP.arisan.participants) || []).map(function (p) {
+              return {
+                id: p.id, member_id: ctx.refMember(p.legacyAnggotaId), person_id: ctx.refPerson(p.silsilahId),
+                draw_key: p.drawKey || '', name: p.nama || '',
+                extra: supaStrip(p, ['id', 'legacyAnggotaId', 'silsilahId', 'drawKey', 'nama'])
+              };
+            });
+          case 'pkek_arisan_schedule':
+            return ((APP.arisan && APP.arisan.schedule) || []).map(function (s, i) {
+              var sid = s.slotIndex != null ? s.slotIndex : i;
+              return {
+                id: 'slot-' + sid, slot_index: sid,
+                winner_participant_id: s.winnerId || null, period: supaYm(s.periode),
+                paid_by_ids: Array.isArray(s.paidByIds) ? s.paidByIds : [],
+                disbursed: !!s.disbursed, transfer_proof: supaProofJson(s.transferProof),
+                extra: supaStrip(s, ['slotIndex', 'winnerId', 'periode', 'paidByIds', 'disbursed', 'transferProof'])
+              };
+            });
+          case 'pkek_audit_log': {
+            var rows = [];
+            (APP.auditLog || []).forEach(function (a) {
+              rows.push({
+                id: a.id, action: a.action || '', detail: a.detail || '',
+                actor_user_id: ctx.myUserId, occurred_at: a.at || new Date().toISOString(),
+                extra: { byUserId: a.byUserId || '', byUsername: a.byUsername || '', byName: a.byName || '', byRole: a.byRole || '' }
+              });
+            });
+            // Riwayat silsilah ikut di tabel yang sama dengan penanda sumber.
+            (S.auditLog || []).forEach(function (a) {
+              rows.push({
+                id: a.id, action: a.action || '', detail: a.detail || '',
+                actor_user_id: ctx.myUserId, occurred_at: a.at || new Date().toISOString(),
+                extra: { source: 'silsilah', personId: a.personId || '', personName: a.personName || '', byUserId: a.byUserId || '', byUsername: a.byUsername || '', byName: a.byName || '' }
+              });
+            });
+            return rows;
+          }
+        }
+        return [];
+      }
+
+      var SUPA_IMPORT_ORDER = ['pkek_settings', 'pkek_people', 'pkek_marriages', 'pkek_members', 'pkek_rules', 'pkek_dues_payments', 'pkek_cash_expenses', 'pkek_financial_transactions', 'pkek_events', 'pkek_anjangsana', 'pkek_arisan', 'pkek_arisan_participants', 'pkek_arisan_schedule', 'pkek_audit_log'];
+      // Tabel tanpa jalur DELETE (RLS menolak / data tidak pernah dihapus fisik).
+      var SUPA_NO_DELETE = { pkek_settings: 1, pkek_arisan: 1, pkek_cash_expenses: 1, pkek_financial_transactions: 1 };
+      // pkek_audit_log tidak punya policy UPDATE — upsert baris lama ditolak;
+      // audit append-only jadi cukup insert baris yang belum ada.
+      var SUPA_APPEND_ONLY = { pkek_audit_log: 1 };
+
+      async function supaSelectIds(table) {
+        var ids = [], from = 0;
+        for (;;) {
+          var r = await SUPA.client.from(table).select('id').range(from, from + 999);
+          if (r.error) throw new Error(table + ': ' + (r.error.message || 'gagal membaca'));
+          var rows = r.data || [];
+          rows.forEach(function (x) { ids.push(x.id); });
+          if (rows.length < 1000) break;
+          from += 1000;
+        }
+        return ids;
+      }
+      async function supaSelectAll(table) {
+        var all = [], from = 0;
+        for (;;) {
+          var r = await SUPA.client.from(table).select('*').range(from, from + 999);
+          if (r.error) throw new Error(table + ': ' + (r.error.message || 'gagal membaca'));
+          var rows = r.data || [];
+          all = all.concat(rows);
+          if (rows.length < 1000) break;
+          from += 1000;
+        }
+        return all;
+      }
+      async function supaWriteTable(table, rows) {
+        if (SUPA_APPEND_ONLY[table]) {
+          var remote = await supaSelectIds(table);
+          var have = {};
+          remote.forEach(function (id) { have[String(id)] = 1; });
+          var fresh = rows.filter(function (r) { return r && r.id != null && !have[String(r.id)]; });
+          for (var i = 0; i < fresh.length; i += 400) {
+            var ir = await SUPA.client.from(table).insert(fresh.slice(i, i + 400));
+            if (ir.error) throw new Error(table + ': ' + (ir.error.message || 'gagal menulis'));
+          }
+          return;
+        }
+        for (var j = 0; j < rows.length; j += 400) {
+          var r = await SUPA.client.from(table).upsert(rows.slice(j, j + 400), { onConflict: 'id' });
+          if (r.error) throw new Error(table + ': ' + (r.error.message || 'gagal menulis'));
+        }
+      }
+      // Tulis penuh satu tabel: upsert semua baris lokal + hapus baris remote
+      // yang sudah tidak ada lokal (kecuali tabel SUPA_NO_DELETE/APPEND_ONLY).
+      async function supaReplaceTable(table, rows) {
+        await supaWriteTable(table, rows);
+        if (SUPA_NO_DELETE[table] || SUPA_APPEND_ONLY[table]) return;
+        var remoteIds = await supaSelectIds(table);
+        var local = {};
+        rows.forEach(function (row) { if (row && row.id != null) local[String(row.id)] = 1; });
+        var del = remoteIds.filter(function (id) { return !local[String(id)]; });
+        for (var j = 0; j < del.length; j += 200) {
+          var dr = await SUPA.client.from(table).delete().in('id', del.slice(j, j + 200));
+          if (dr.error) throw new Error(table + ' (hapus): ' + (dr.error.message || 'gagal menghapus'));
+        }
+      }
+
+      var SUPA_SLICE_TABLES = {
+        settings: ['pkek_settings'],
+        silsilah: ['pkek_people', 'pkek_marriages', 'pkek_audit_log'],
+        anggota: ['pkek_members'],
+        aturan: ['pkek_rules'],
+        iuranPayments: ['pkek_dues_payments'],
+        kasPengeluaran: ['pkek_cash_expenses'],
+        financialTransactions: ['pkek_financial_transactions'],
+        kegiatanTriwulan: ['pkek_events'],
+        anjangsana: ['pkek_anjangsana'],
+        arisan: ['pkek_arisan', 'pkek_arisan_participants', 'pkek_arisan_schedule'],
+        auditLog: ['pkek_audit_log']
+      };
+      var supaPushTimers = {};
+      function supaQueuePush(slice) {
+        if (!SUPA_SLICE_TABLES[slice]) return;
+        clearTimeout(supaPushTimers[slice]);
+        supaPushTimers[slice] = setTimeout(function () { supaPushSlice(slice); }, 1200);
+      }
+      async function supaPushSlice(slice) {
+        if (!useSupaAuth()) return;
+        var tables = SUPA_SLICE_TABLES[slice];
+        if (!tables) return;
+        var p = (async function () {
+          await supaEnsureMyUserId();
+          var ctx = supaCtx();
+          for (var i = 0; i < tables.length; i++) {
+            await supaReplaceTable(tables[i], supaRowsFor(tables[i], ctx));
+          }
+        })();
+        SUPA_SYNC.inflight.push(p);
+        try { await p; } catch (err) { console.warn('Supabase push [' + slice + ']:', err); }
+        finally {
+          var ix = SUPA_SYNC.inflight.indexOf(p);
+          if (ix >= 0) SUPA_SYNC.inflight.splice(ix, 1);
+        }
+      }
+      // Pastikan semua push tertunda selesai sebelum pull — jangan sampai
+      // perubahan lokal tertimpa snapshot remote.
+      async function supaFlushPendingPushes() {
+        var pending = Object.keys(supaPushTimers);
+        pending.forEach(function (sl) { clearTimeout(supaPushTimers[sl]); delete supaPushTimers[sl]; });
+        var jobs = pending.map(function (sl) { return supaPushSlice(sl); });
+        if (SUPA_SYNC.inflight.length) jobs = jobs.concat(SUPA_SYNC.inflight.slice());
+        if (jobs.length) { try { await Promise.all(jobs); } catch (e) { } }
+      }
+
+      /* ----- Pull: baris → objek APP ----- */
+      function supaMergeExtra(row, mapped) {
+        return Object.assign({}, row.extra || {}, mapped);
+      }
+      function supaPersonFromRow(r) {
+        return supaMergeExtra(r, {
+          id: r.id, nama: r.name || '', namaPanggilan: r.nickname || '', gender: r.gender || '',
+          lahir: r.birth_date || '', wafat: r.death_date || '', meninggal: !!r.is_deceased,
+          ayahId: r.father_id || '', ibuId: r.mother_id || '',
+          anakKe: r.child_order != null ? String(r.child_order) : '',
+          pekerjaan: r.occupation || '', alamat: r.address || '', catatan: r.notes || '',
+          isFounder: !!r.is_founder, isAdopted: !!r.is_adopted
+        });
+      }
+      function supaMarriageFromRow(r) {
+        return supaMergeExtra(r, { id: r.id, a: r.person_a_id || '', b: r.person_b_id || '', status: r.status || '' });
+      }
+      function supaMemberFromRow(r) {
+        return supaMergeExtra(r, {
+          id: r.id, nama: r.name || '', silsilahId: r.person_id || '', telepon: r.phone || '', alamat: r.address || '',
+          tglGabung: r.joined_on || '', setujuIuran: !!r.dues_agreed, aktif: r.active !== false
+        });
+      }
+      function supaRuleFromRow(r) {
+        return supaMergeExtra(r, { id: r.id, pasal: r.article || '', judul: r.title || '', isi: r.content || '', tanggal: r.effective_on || '', aktif: r.active !== false });
+      }
+      function supaDuesFromRow(r) {
+        return supaMergeExtra(r, {
+          id: r.id, anggotaId: r.member_id || '', periode: r.period || '', iuranPaid: !!r.paid,
+          iuranNominal: supaNum(r.total_amount), kasNominal: supaNum(r.cash_amount),
+          dansosNominal: supaNum(r.social_fund_amount), tglBayar: r.paid_on || '', catatan: r.note || ''
+        });
+      }
+      function supaCashFromRow(r) {
+        return supaMergeExtra(r, {
+          id: r.id, tanggal: r.expense_date || '', nominal: supaNum(r.amount), keterangan: r.description || '',
+          kategori: r.category || '', dibatalkan: !!r.cancelled, dibatalkanPada: r.cancelled_at || ''
+        });
+      }
+      function supaFinFromRow(r) {
+        return supaMergeExtra(r, {
+          id: r.id, tanggal: r.transaction_date || '', jenis: r.kind || '', kategori: r.category || '',
+          dana: r.fund_source || '', nominal: supaNum(r.amount), keterangan: r.description || '',
+          bukti: r.proof || undefined, status: r.cancelled ? 'dibatalkan' : '', riwayat: Array.isArray(r.history) ? r.history : [],
+          dibatalkan: !!r.cancelled, dibatalkanPada: r.cancelled_at || ''
+        });
+      }
+      function supaArisanParticipantFromRow(r) {
+        return supaMergeExtra(r, { id: r.id, legacyAnggotaId: r.member_id || '', silsilahId: r.person_id || '', drawKey: r.draw_key || '', nama: r.name || '' });
+      }
+      function supaArisanSlotFromRow(r) {
+        return supaMergeExtra(r, {
+          slotIndex: r.slot_index, winnerId: r.winner_participant_id || '', periode: r.period || '',
+          paidByIds: Array.isArray(r.paid_by_ids) ? r.paid_by_ids : [], disbursed: !!r.disbursed,
+          transferProof: r.transfer_proof || null
+        });
+      }
+      function supaAuditParts(rows) {
+        var app = [], sil = [];
+        (rows || []).forEach(function (r) {
+          var ex = r.extra || {};
+          if (ex.source === 'silsilah') {
+            sil.push({ id: r.id, action: r.action || '', personId: ex.personId || '', personName: ex.personName || '', byUserId: ex.byUserId || '', byUsername: ex.byUsername || '', byName: ex.byName || '', at: r.occurred_at || '', detail: r.detail || '' });
+          } else {
+            app.push({ id: r.id, action: r.action || '', byUserId: ex.byUserId || '', byUsername: ex.byUsername || '', byName: ex.byName || '', byRole: ex.byRole || '', at: r.occurred_at || '', detail: r.detail || '' });
+          }
+        });
+        return { app: app, sil: sil };
+      }
+      function supaSortAuditDesc(arr) {
+        (arr || []).sort(function (a, b) { return String(b.at || '').localeCompare(String(a.at || '')); });
+        return arr;
+      }
+      // Merge (bukan replace) — akun yang belum diprovisioning di Supabase
+      // tetap dipertahankan agar tidak ada yang hilang selama transisi.
+      function supaMergeRemoteUsers(rows) {
+        var byUn = {};
+        (APP.users || []).forEach(function (u) { if (u && u.username) byUn[String(u.username).toLowerCase()] = u; });
+        rows.forEach(function (r) {
+          var un = String(r.username || '').toLowerCase();
+          var ex = byUn[un];
+          if (ex) {
+            ex.role = r.role || ex.role;
+            ex.active = r.active !== false;
+            ex.silsilahId = r.person_id || ex.silsilahId || '';
+            ex.passwordChangeRequired = r.password_change_required === true;
+            ex.memberDefaultPasswordVersion = r.member_default_password_version;
+            ex.supa = true;
+            if (!ex.nama || ex.nama === ex.username) ex.nama = r.display_name || ex.nama;
+          } else {
+            APP.users = APP.users || [];
+            APP.users.push({
+              id: r.id, username: r.username, nama: r.display_name || r.username, role: r.role || 'member',
+              active: r.active !== false, silsilahId: r.person_id || '',
+              passwordChangeRequired: r.password_change_required === true,
+              memberDefaultPasswordVersion: r.member_default_password_version, supa: true
+            });
+          }
+        });
+      }
+      function supaApplyRemote(got) {
+        if (got.pkek_settings && got.pkek_settings[0] && got.pkek_settings[0].data) {
+          APP.settings = Object.assign({}, APP.settings, got.pkek_settings[0].data);
+        }
+        var auditParts = got.pkek_audit_log ? supaAuditParts(got.pkek_audit_log) : null;
+        if (got.pkek_people) {
+          var silBase = APP.silsilah || {};
+          APP.silsilah = Object.assign({}, silBase, {
+            people: got.pkek_people.map(supaPersonFromRow),
+            marriages: got.pkek_marriages ? got.pkek_marriages.map(supaMarriageFromRow) : (silBase.marriages || []),
+            auditLog: auditParts ? auditParts.sil : (silBase.auditLog || [])
+          });
+          S = APP.silsilah;
+        } else if (auditParts) {
+          APP.silsilah = APP.silsilah || {};
+          APP.silsilah.auditLog = auditParts.sil;
+          S = APP.silsilah;
+        }
+        if (got.pkek_members) APP.anggota = got.pkek_members.map(supaMemberFromRow);
+        if (got.pkek_rules) APP.aturan = got.pkek_rules.map(supaRuleFromRow);
+        if (got.pkek_dues_payments) APP.iuranPayments = got.pkek_dues_payments.map(supaDuesFromRow);
+        if (got.pkek_cash_expenses) APP.kasPengeluaran = got.pkek_cash_expenses.map(supaCashFromRow);
+        if (got.pkek_financial_transactions) APP.financialTransactions = got.pkek_financial_transactions.map(supaFinFromRow);
+        if (got.pkek_events) APP.kegiatanTriwulan = got.pkek_events.map(function (r) { return r.data || {}; }).filter(function (k) { return k && k.id; });
+        if (got.pkek_anjangsana) APP.anjangsana = got.pkek_anjangsana.map(function (r) { return r.data || {}; }).filter(function (k) { return k && k.id; });
+        if (got.pkek_arisan) {
+          var arRow = got.pkek_arisan[0] || null;
+          var arExtra = (arRow && arRow.extra) || {};
+          var base = arRow ? Object.assign({}, arExtra, {
+            besaran: supaNum(arRow.contribution_amount),
+            jumlahBulan: arRow.number_of_months || 0,
+            mulaiBulan: arRow.start_period || '',
+            drawn: !!arRow.drawn,
+            drawnAt: arRow.drawn_at || '',
+            drawnBy: arExtra.drawnBy || ''
+          }) : (APP.arisan || {});
+          base.participants = got.pkek_arisan_participants ? got.pkek_arisan_participants.map(supaArisanParticipantFromRow) : (base.participants || []);
+          base.schedule = got.pkek_arisan_schedule ? got.pkek_arisan_schedule.map(supaArisanSlotFromRow) : (base.schedule || []);
+          if (!Array.isArray(base.changeLog)) base.changeLog = arExtra.changeLog || [];
+          APP.arisan = base;
+        }
+        if (auditParts) {
+          APP.auditLog = supaSortAuditDesc(auditParts.app);
+          if (APP.silsilah && APP.silsilah.auditLog) APP.silsilah.auditLog = supaSortAuditDesc(APP.silsilah.auditLog);
+        }
+        if (got.pkek_users) supaMergeRemoteUsers(got.pkek_users);
+        rebuildUserDirectory();
+      }
+      async function supaPullAll() {
+        if (!useSupaAuth()) return false;
+        await supaFlushPendingPushes();
+        var got = {};
+        var tables = ['pkek_settings', 'pkek_people', 'pkek_marriages', 'pkek_members', 'pkek_rules', 'pkek_dues_payments', 'pkek_cash_expenses', 'pkek_financial_transactions', 'pkek_events', 'pkek_anjangsana', 'pkek_arisan', 'pkek_arisan_participants', 'pkek_arisan_schedule', 'pkek_audit_log'];
+        for (var i = 0; i < tables.length; i++) {
+          try { got[tables[i]] = await supaSelectAll(tables[i]); }
+          catch (err) { console.warn('Supabase pull [' + tables[i] + ']:', err); got[tables[i]] = null; }
+        }
+        try { got.pkek_users = await supaSelectAll('pkek_users'); } catch (e) { got.pkek_users = null; }
+        supaApplyRemote(got);
+        saveLocalOnly();
+        return true;
+      }
+
+      // Mengembalikan {table: jumlahBaris} atau melempar Error berisi tabel+pesan.
+      async function supaImportAll(onProgress) {
+        if (!SUPA.client) throw new Error('Client Supabase belum terhubung.');
+        await supaEnsureMyUserId();
+        var ctx = supaCtx();
+        var stats = {};
+        for (var i = 0; i < SUPA_IMPORT_ORDER.length; i++) {
+          var table = SUPA_IMPORT_ORDER[i];
+          var rows = supaRowsFor(table, ctx);
+          stats[table] = rows.length;
+          if (rows.length) {
+            await supaWriteTable(table, rows);
+            if (onProgress) onProgress(table, rows.length);
+          }
+        }
+        return stats;
+      }
+
+      // Provisioning massal akun APP.users → Supabase Auth + pkek_users lewat
+      // Edge Function provision-user. Password sementara standar anggota;
+      // semua akun baru dipaksa ganti password saat login pertama.
+      async function supaProvisionAccounts(onProgress) {
+        if (!SUPA.client || !SUPA.cfg) throw new Error('Client Supabase belum terhubung.');
+        var sess = await SUPA.client.auth.getSession();
+        var token = sess && sess.data && sess.data.session && sess.data.session.access_token;
+        if (!token) throw new Error('Sesi Supabase tidak aktif. Logout lalu login ulang.');
+        var existing = {};
+        try {
+          var er = await SUPA.client.from('pkek_users').select('username');
+          if (er.error) throw er.error;
+          (er.data || []).forEach(function (x) { existing[String(x.username || '').toLowerCase()] = 1; });
+        } catch (e) { throw new Error('Gagal membaca daftar akun Supabase: ' + (e.message || e)); }
+        var url = String(SUPA.cfg.url).replace(/\/+$/, '') + '/functions/v1/provision-user';
+        var results = { created: 0, skipped: 0, failed: [] };
+        var users = (APP.users || []).slice();
+        for (var i = 0; i < users.length; i++) {
+          var u = users[i];
+          if (!u || !u.username) continue;
+          var un = String(u.username).toLowerCase();
+          if (existing[un]) { results.skipped++; if (onProgress) onProgress(u.username, 'sudah ada'); continue; }
+          var body = {
+            username: u.username,
+            display_name: u.nama || u.username,
+            password: MEMBER_DEFAULT_PASSWORD,
+            role: u.role || 'member',
+            person_id: u.silsilahId || null
+          };
+          try {
+            var resp = await fetch(url, {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                'Authorization': 'Bearer ' + token,
+                'apikey': SUPA.cfg.anonKey
+              },
+              body: JSON.stringify(body)
+            });
+            var data = null;
+            try { data = await resp.json(); } catch (e2) { }
+            if (resp.ok && data && data.user) {
+              results.created++;
+              existing[un] = 1;
+              if (onProgress) onProgress(u.username, 'dibuat');
+            } else {
+              var msg = (data && data.error) || ('HTTP ' + resp.status);
+              results.failed.push(u.username + ': ' + msg);
+              if (onProgress) onProgress(u.username, 'gagal — ' + msg);
+            }
+          } catch (err) {
+            results.failed.push(u.username + ': ' + (err && err.message || err));
+            if (onProgress) onProgress(u.username, 'gagal — ' + (err && err.message || err));
+          }
+        }
+        return results;
+      }
+
       function notifyStorageFull() {
         storageFullIssue = true;
         maybeWarnStorageFull();
@@ -5930,6 +6676,10 @@
           // Doc publik memuat ringkasan silsilah, kepengurusan (settings), dan
           // kegiatan — perbarui juga saat slice tersebut berubah, bukan hanya settings.
           if (list.indexOf('settings') >= 0 || list.indexOf('silsilah') >= 0 || list.indexOf('kegiatanTriwulan') >= 0) pushPublicDoc();
+        }
+        if (useSupaAuth()) {
+          var supaList = list || ['settings', 'users', 'aturan', 'anggota', 'iuranPayments', 'kasPengeluaran', 'financialTransactions', 'kegiatanTriwulan', 'anjangsana', 'arisan', 'silsilah', 'auditLog', 'changeRequests', 'userDirectory'];
+          supaList.forEach(function (sl) { supaQueuePush(sl); });
         }
       }
       setInterval(function () {
@@ -6247,6 +6997,11 @@
         if (lock.locked) { return done({ ok: false, msg: 'Terlalu banyak percobaan login. Coba lagi dalam ' + lock.secs + ' detik.' }); }
         var fail = function (msg) { loginFail(un); return done({ ok: false, msg: msg }); };
         var ok = function () { loginOk(un); return done({ ok: true }); };
+        // Mode Supabase: kredensial diverifikasi Supabase Auth (bukan
+        // passHash lokal / Firebase), jadi lewati pullLoginDirectory.
+        if (useSupaAuth()) {
+          return supaLoginAttempt(un, password || '', fail, ok);
+        }
         var attempt = function () {
         var u = APP.users.find(function (x) { return x.username.toLowerCase() === un; });
         // userDirectory di-pull sesi anonymous SEBELUM login — satu-satunya data
@@ -6323,6 +7078,7 @@
         currentUser = null;
         localAuthBypass = false;
         try { if (FB.auth) FB.auth.signOut(); } catch (e) { }
+        try { if (SUPA.client) SUPA.client.auth.signOut(); } catch (e) { }
         try { sessionStorage.removeItem(SESSION_KEY); } catch (e) { }
         closeDlg();
         showAuthOrApp();
@@ -8550,7 +9306,38 @@
           return '<button type="button" class="btn" data-act="migrate-slice" data-key="' + d[0] + '">Migrasi ' + d[1] + '</button>';
         }).join('');
 
+        var selectedDb = loadDbProvider();
+        var supaSaved = loadSupaConfig();
+        var supaUrl = supaSaved ? supaSaved.url : '';
+        var supaKey = supaSaved ? supaSaved.anonKey : '';
+        var dbChoice = '<div class="panel-head" style="margin-bottom:12px"><div><h3 style="margin:0">Pilih Database</h3><p id="dbProviderInfo" style="margin:4px 0 0;color:var(--mute);font-size:14px">Pilihan sementara disimpan di browser. Firebase tetap menjadi database aktif sampai migrasi selesai.</p></div></div>'
+          + '<div class="row2" style="gap:10px;margin-bottom:14px">'
+          + '  <label style="display:flex;align-items:center;gap:10px;padding:12px;border:1px solid var(--line);border-radius:12px"><input type="radio" name="dbProvider" id="dbProviderFirebase" value="firebase"' + (selectedDb === 'firebase' ? ' checked' : '') + '> <b>Firebase Realtime Database</b></label>'
+          + '  <label style="display:flex;align-items:center;gap:10px;padding:12px;border:1px solid var(--line);border-radius:12px"><input type="radio" name="dbProvider" id="dbProviderSupabase" value="supabase"' + (selectedDb === 'supabase' ? ' checked' : '') + '> <b>Supabase</b></label>'
+          + '</div>';
+
+        var supaPanel = '<div class="panel">'
+          + '  <div class="panel-head"><div><h2>Koneksi Database Supabase</h2><p style="margin:0;color:var(--mute);font-size:14px">Backend baru hasil migrasi. Masih tahap persiapan — data belum dialihkan dari Firebase.</p></div>'
+          + '  <span id="supaStatusPill" class="sync-pill' + (SUPA.status === 'cloud' ? ' cloud' : SUPA.status === 'error' ? ' err' : '') + '"><span class="sync-dot"></span> ' + esc(SUPA.msg) + '</span></div>'
+          + (!can.editPengaturan() ? '<div class="info-banner warn">Hanya Admin yang dapat mengubah konfigurasi Supabase.</div>' : '')
+          + '  <form id="supaForm">'
+          + '    <div class="fld"><label for="supa_url">Supabase Project URL</label><input id="supa_url" type="url" value="' + esc(supaUrl) + '" placeholder="https://abcdefgh.supabase.co"' + dis + '></div>'
+          + '    <div class="fld"><label for="supa_key">Anon Public Key</label><input id="supa_key" value="' + esc(supaKey) + '" placeholder="eyJhbGciOi..." autocomplete="off"' + dis + '></div>'
+          + '    <div class="err" id="supaErr"></div>'
+          + (can.editPengaturan()
+            ? '<div style="display:flex;flex-wrap:wrap;gap:8px">'
+            + '  <button type="submit" class="btn pri">Simpan &amp; Tes Koneksi Supabase</button>'
+            + '  <button type="button" class="btn danger" data-act="supa-disconnect">Hapus Konfigurasi</button>'
+            + (can.isSuper() ? '  <button type="button" class="btn" data-act="supa-import">Salin Data ke Supabase</button>' : '')
+            + (can.isSuper() && useSupaAuth() ? '  <button type="button" class="btn" data-act="supa-provision">Provisioning Akun</button>' : '')
+            + (useSupaAuth() ? '  <button type="button" class="btn" data-act="supa-refresh">Muat Ulang dari Supabase</button>' : '')
+            + '</div>'
+            : '')
+          + '  </form>'
+          + '</div>';
+
         return '<div class="panel">'
+          + dbChoice
           + '  <div class="panel-head"><div><h2>Koneksi Database Firebase</h2><p style="margin:0;color:var(--mute);font-size:14px">Hubungkan aplikasi ke Firebase Realtime Database (RTDB) agar data silsilah, anggota, iuran &amp; arisan tersinkron online antar perangkat.</p></div>'
           + '  <span class="' + ($('#cloudPill') ? $('#cloudPill').className : 'sync-pill') + '"><span class="sync-dot"></span> ' + esc(FB.msg) + '</span></div>'
           + (!can.editPengaturan() ? '<div class="info-banner warn">Hanya Admin yang dapat mengubah konfigurasi Firebase.</div>' : '')
@@ -8582,7 +9369,8 @@
           + '    <li>Jika ingin di-host online untuk semua anggota, salin kode konfigurasi di bawah ini ke variabel <code>DEFAULT_FIREBASE_CONFIG</code> di file HTML lalu deploy ke <b>Firebase Hosting</b>.</li>'
           + '  </ol>'
           + '  <div class="code-box">' + esc('{\n  "rules": {\n    "paguyuban_v2": { ".read": "auth != null", ".write": "auth != null" }\n  }\n}') + '</div>'
-          + '</div>';
+          + '</div>'
+          + supaPanel;
       }
 
       /* ==================== CADANGAN DATA (ADMIN) ==================== */
@@ -10441,11 +11229,43 @@
           if (!currentUser) return;
           var currentPass = $('#pw_current').value;
           var newPass = $('#pw_new').value;
-          if (currentUser.passHash !== sha256(currentPass)) { $('#pwErr').textContent = 'Password saat ini tidak sesuai.'; return; }
           if (newPass.length < 8) { $('#pwErr').textContent = 'Password baru minimal 8 karakter.'; return; }
           if (newPass !== $('#pw_confirm').value) { $('#pwErr').textContent = 'Ulangan password baru tidak sama.'; return; }
           var account = APP.users.find(function (u) { return u.id === currentUser.id; });
           if (!account) return logout();
+          if (useSupaAuth()) {
+            // Mode Supabase: password dikelola Supabase Auth. Password lama
+            // tidak diverifikasi ulang (sesi Auth sudah aktif); flag
+            // password_change_required dibersihkan di pkek_users.
+            $('#pwErr').textContent = '';
+            var btn = e.target.querySelector('button[type="submit"]');
+            if (btn) btn.disabled = true;
+            SUPA.client.auth.updateUser({ password: newPass }).then(function (upd) {
+              if (upd && upd.error) throw upd.error;
+              var changedAt = new Date().toISOString();
+              account.passHash = sha256(newPass);
+              account.passwordChangeRequired = false;
+              account.memberDefaultPasswordVersion = MEMBER_DEFAULT_PASSWORD_VERSION;
+              account.passwordChangedAt = changedAt;
+              currentUser = account;
+              saveApp(['users']);
+              var authUid = SUPA.client.auth.currentUser && SUPA.client.auth.currentUser.id;
+              var flagP = authUid
+                ? SUPA.client.from('pkek_users').update({ password_change_required: false, password_changed_at: changedAt }).eq('auth_user_id', authUid)
+                : Promise.resolve({ error: null });
+              return flagP.then(function (fr) {
+                if (btn) btn.disabled = false;
+                closeDlg();
+                showAuthOrApp();
+                notifyPasswordChanged('Password akun ' + account.username + ' berhasil diubah.' + (fr && fr.error ? ' (Catatan: flag wajib-ganti di server belum tersinkron — akan diminta lagi saat login berikutnya.)' : ''));
+              });
+            }).catch(function (err) {
+              if (btn) btn.disabled = false;
+              $('#pwErr').textContent = 'Gagal mengubah password: ' + ((err && err.message) || 'kesalahan tidak diketahui');
+            });
+            return;
+          }
+          if (account.passHash !== sha256(currentPass)) { $('#pwErr').textContent = 'Password saat ini tidak sesuai.'; return; }
           var oldAuthEmail = authEmailFor(account).toLowerCase();
           account.passHash = sha256(newPass);
           account.passwordChangeRequired = false;
@@ -10724,6 +11544,34 @@
             $('#fbErr').style.color = 'var(--danger)';
             $('#fbErr').textContent = err.message || 'Format firebaseConfig tidak valid.';
           }
+        } else if (e.target.id === 'supaForm') {
+          if (!can.editPengaturan()) return;
+          e.preventDefault();
+          var sUrl = ($('#supa_url').value || '').trim().replace(/\/+$/, '');
+          var sKey = ($('#supa_key').value || '').trim();
+          var sErr = $('#supaErr');
+          if (!/^https:\/\/[a-z0-9-]+\.supabase\.co$/i.test(sUrl)) {
+            sErr.style.color = 'var(--danger)';
+            sErr.textContent = 'URL Supabase tidak valid (format: https://<project>.supabase.co).';
+            return;
+          }
+          if (!sKey || sKey.length < 20) {
+            sErr.style.color = 'var(--danger)';
+            sErr.textContent = 'Anon public key wajib diisi.';
+            return;
+          }
+          var sEntry = { enabled: true, url: sUrl, anonKey: sKey };
+          localStorage.setItem(SUPA_CFG_KEY, JSON.stringify(sEntry));
+          sErr.style.color = 'var(--acc)';
+          sErr.textContent = 'Menguji koneksi ke Supabase...';
+          connectSupabase(sEntry).then(function (ok) {
+            renderManajemen();
+            var el = $('#supaErr');
+            if (el) {
+              el.style.color = ok ? 'var(--ok)' : 'var(--danger)';
+              el.textContent = ok ? 'Konfigurasi Supabase tersimpan & server terjangkau.' : 'Server tidak terjangkau. Periksa URL, anon key, dan koneksi internet.';
+            }
+          });
         } else if (e.target.id === 'kepPeriodForm') {
           if (!can.editPengaturan()) return;
           e.preventDefault();
@@ -10741,6 +11589,15 @@
           manPaymentDate = t.value || todayISO();
           manMonth = manPaymentDate.slice(0, 7) || curMonthISO();
           renderManajemen();
+        }
+        if (t.name === 'dbProvider') {
+          var dp = saveDbProvider(t.value);
+          var dpInfo = $('#dbProviderInfo');
+          if (dpInfo) {
+            dpInfo.textContent = dp === 'supabase'
+              ? 'Supabase dipilih — masih tahap persiapan; Firebase tetap menangani sinkronisasi data sampai migrasi selesai.'
+              : 'Firebase Realtime Database tetap menangani sinkronisasi data.';
+          }
         }
         if (t.id === 'arMonthSelect') { arisanViewMonth = parseInt(t.value, 10) || 1; renderArisan(); }
         if (t.id === 'repPeriod') { reportPeriod = t.value || 'all'; renderLaporan(); }
@@ -11621,6 +12478,74 @@
             FB.enabled = false; FB.db = null; FB.rtdb = null; FB.auth = null; FB.storage = null; FB.status = 'local'; FB.msg = 'Mode Lokal';
             updateSyncPills();
             renderManajemen();
+            return;
+          }
+          if (act === 'supa-disconnect') {
+            if (!can.editPengaturan()) return;
+            try { localStorage.removeItem(SUPA_CFG_KEY); } catch (ex) { }
+            SUPA.enabled = false; SUPA.client = null; SUPA.cfg = null; SUPA.status = 'local'; SUPA.msg = 'Mode Lokal';
+            updateSupaStatus();
+            renderManajemen();
+            return;
+          }
+          if (act === 'supa-import') {
+            if (!can.isSuper() || !useSupaAuth()) return;
+            openDlg('<div class="dh"><div><h2>Salin Data ke Supabase?</h2><p>Semua data aplikasi (silsilah, anggota, iuran, kas, kegiatan, arisan, aturan, audit) akan disalin ke database Supabase. Data yang sudah ada akan ditimpa dengan data lokal terkini. Data akun/login TIDAK ikut disalin.</p></div><button class="x" data-close>&times;</button></div>'
+              + '<div class="df"><button class="btn" data-close>Batal</button><button class="btn pri" data-act="supa-import-ok">Ya, Salin Sekarang</button></div>');
+            return;
+          }
+          if (act === 'supa-provision') {
+            if (!can.isSuper() || !useSupaAuth()) return;
+            openDlg('<div class="dh"><div><h2>Provisioning Akun ke Supabase?</h2><p>Semua akun di daftar pengguna akan dibuatkan di Supabase Auth + <b>pkek_users</b>. Password sementara untuk semua akun: <b>' + esc(MEMBER_DEFAULT_PASSWORD) + '</b> — setiap orang <b>wajib ganti password</b> saat login pertama. Akun yang sudah ada dilewati.</p></div><button class="x" data-close>&times;</button></div>'
+              + '<div class="df"><button class="btn" data-close>Batal</button><button class="btn pri" data-act="supa-provision-ok">Ya, Buatkan Sekarang</button></div>');
+            return;
+          }
+          if (act === 'supa-provision-ok') {
+            if (!can.isSuper() || !useSupaAuth()) return;
+            closeDlg();
+            var pvErr = $('#supaErr');
+            if (pvErr) { pvErr.style.color = 'var(--acc)'; pvErr.textContent = 'Memprovisioning akun...'; }
+            supaProvisionAccounts(function (un, st) {
+              if (pvErr) pvErr.textContent = 'Provisioning... ' + un + ' (' + st + ')';
+            }).then(function (res) {
+              var msg = 'Selesai: ' + res.created + ' dibuat, ' + res.skipped + ' sudah ada'
+                + (res.failed.length ? ', ' + res.failed.length + ' gagal (' + res.failed.slice(0, 3).join('; ') + (res.failed.length > 3 ? ' …' : '') + ')' : '') + '.';
+              if (pvErr) { pvErr.style.color = res.failed.length ? 'var(--danger)' : 'var(--ok)'; pvErr.textContent = msg; }
+              logAppAudit('supa-provision', msg);
+              saveApp(['auditLog']);
+            }).catch(function (err) {
+              if (pvErr) { pvErr.style.color = 'var(--danger)'; pvErr.textContent = 'Provisioning gagal: ' + (err && err.message || err); }
+            });
+            return;
+          }
+          if (act === 'supa-refresh') {
+            if (!useSupaAuth()) return;
+            var refErr = $('#supaErr');
+            if (refErr) { refErr.style.color = 'var(--acc)'; refErr.textContent = 'Memuat data dari Supabase...'; }
+            supaPullAll().then(function (ok) {
+              if (refErr) { refErr.style.color = ok ? 'var(--ok)' : 'var(--danger)'; refErr.textContent = ok ? 'Data berhasil dimuat ulang dari Supabase.' : 'Gagal memuat data.'; }
+              if (ok && currentUser) { var pg = activePage; navigate(pg); }
+            }).catch(function (err) {
+              if (refErr) { refErr.style.color = 'var(--danger)'; refErr.textContent = 'Gagal memuat: ' + (err && err.message || err); }
+            });
+            return;
+          }
+          if (act === 'supa-import-ok') {
+            if (!can.isSuper() || !useSupaAuth()) return;
+            closeDlg();
+            var errEl = $('#supaErr');
+            if (errEl) { errEl.style.color = 'var(--acc)'; errEl.textContent = 'Mengimpor data ke Supabase...'; }
+            supaImportAll(function (table, n) {
+              if (errEl) errEl.textContent = 'Mengimpor... ' + table + ' (' + n + ' baris)';
+            }).then(function (stats) {
+              var total = Object.keys(stats).reduce(function (a, k) { return a + stats[k]; }, 0);
+              var summary = Object.keys(stats).filter(function (k) { return stats[k] > 0; }).map(function (k) { return k + '=' + stats[k]; }).join(', ');
+              if (errEl) { errEl.style.color = 'var(--ok)'; errEl.textContent = 'Import selesai: ' + total + ' baris (' + summary + ').'; }
+              logAppAudit('supa-import', 'Data disalin ke Supabase: ' + summary);
+              saveApp(['auditLog']);
+            }).catch(function (err) {
+              if (errEl) { errEl.style.color = 'var(--danger)'; errEl.textContent = 'Import gagal: ' + (err && err.message || err); }
+            });
             return;
           }
           /* --- Program & Kegiatan Triwulan --- */
@@ -13392,6 +14317,8 @@
       showAuthOrApp();
       var fbEntry = loadFbConfig();
       if (fbEntry) { connectFirebase(fbEntry); }
+      var supaEntry = loadSupaConfig();
+      if (supaEntry) { connectSupabase(supaEntry); }
     })();
   </script>
 </body>

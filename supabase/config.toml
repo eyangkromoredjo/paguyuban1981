@@ -1,0 +1,4 @@
+project_id = "thfxlfusgcoiljmrocle"
+
+[functions.provision-user]
+verify_jwt = false
