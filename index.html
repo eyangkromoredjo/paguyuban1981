@@ -4111,23 +4111,19 @@
       var DEFAULT_PAGUYUBAN_NAME = 'PAGUYUBAN KELUARGA EYANG KROMOREDJO';
 
       function loadDbProvider() {
-        try {
-          var provider = String(localStorage.getItem(DB_PROVIDER_KEY) || 'firebase').toLowerCase();
-          return provider === 'supabase' ? 'supabase' : 'firebase';
-        } catch (e) {
-          return 'firebase';
-        }
+        // Firebase sudah diputus total — provider selalu Supabase.
+        // (Nilai lama di localStorage diabaikan; rollback = kode versi GitHub.)
+        return 'supabase';
       }
 
       function saveDbProvider(provider) {
-        var value = provider === 'supabase' ? 'supabase' : 'firebase';
-        try { localStorage.setItem(DB_PROVIDER_KEY, value); } catch (e) {}
-        return value;
+        try { localStorage.setItem(DB_PROVIDER_KEY, 'supabase'); } catch (e) {}
+        return 'supabase';
       }
 
       // Stempel build — WAJIB diubah setiap rilis agar mudah dibedakan di layar
       // login (format: 'YYYY-MM-DD HH:mm').
-      var APP_BUILD = '2026-12-30 15:35';
+      var APP_BUILD = '2026-12-30 16:50';
 
       var $ = function (s) { return document.querySelector(s); };
       var $$ = function (s) { return document.querySelectorAll(s); };
@@ -4770,6 +4766,11 @@
       }
 
       function loadFbConfig() {
+        // Firebase sudah diputus total — migrasi ke Supabase selesai.
+        // Konfigurasi lama tetap tersimpan di repo/GitHub sebagai arsip.
+        return null;
+        // eslint-disable-next-line no-unreachable
+        if (loadDbProvider() === 'supabase') return null;
         if (DEFAULT_FIREBASE_CONFIG && DEFAULT_FIREBASE_CONFIG.apiKey) {
           return { enabled: true, collection: 'paguyuban_v2', config: DEFAULT_FIREBASE_CONFIG, engine: 'rtdb' };
         }
@@ -4803,11 +4804,15 @@
         var cls = 'sync-pill' + (SUPA.status === 'cloud' ? ' cloud' : SUPA.status === 'error' ? ' err' : '');
         var el = $('#supaStatusPill');
         if (el) { el.className = cls; el.innerHTML = '<span class="sync-dot"></span> ' + esc(SUPA.msg); }
+        updateSyncPills();
       }
 
       function updateSyncPills() {
-        var cls = 'sync-pill' + (FB.status === 'cloud' ? ' cloud' : FB.status === 'error' ? ' err' : '');
-        var txt = '<span class="sync-dot"></span> ' + esc(FB.msg);
+        var useSupa = loadDbProvider() === 'supabase';
+        var status = useSupa ? SUPA.status : FB.status;
+        var msg = useSupa ? SUPA.msg : FB.msg;
+        var cls = 'sync-pill' + (status === 'cloud' ? ' cloud' : status === 'error' ? ' err' : '');
+        var txt = '<span class="sync-dot"></span> ' + esc(msg);
         var p1 = $('#loginSyncPill'), p2 = $('#cloudPill');
         if (p1) { p1.className = cls; p1.innerHTML = txt; }
         if (p2) { p2.className = cls; p2.innerHTML = txt; }
@@ -5627,9 +5632,41 @@
         if (!FB.storage || !path) return;
         FB.storage.ref(path).delete().catch(function () { });
       }
+      /* ---------- Supabase Storage (gambar) ---------- */
+      var SUPA_BUCKET = 'pkek-images';
+      function supaPublicUrl(path) {
+        return String(SUPA.cfg.url).replace(/\/+$/, '') + '/storage/v1/object/public/' + SUPA_BUCKET + '/' + path;
+      }
+      function uploadImageToSupa(dataUrl, path) {
+        if (!SUPA.client) return Promise.reject(new Error('Supabase Storage belum aktif.'));
+        var blob = dataUrlToBlob(dataUrl);
+        return SUPA.client.storage.from(SUPA_BUCKET).upload(path, blob, {
+          contentType: blob.type || 'image/jpeg',
+          upsert: false
+        }).then(function (r) {
+          if (r.error) throw r.error;
+          return { storagePath: path, supaBucket: SUPA_BUCKET, supa: true, url: supaPublicUrl(path) };
+        });
+      }
+      function deleteSupaFile(obj) {
+        if (!SUPA.client || !obj || !obj.storagePath) return;
+        SUPA.client.storage.from(obj.supaBucket || SUPA_BUCKET).remove([obj.storagePath]).then(function (r) {
+          if (r.error) console.warn('Gagal hapus file Supabase Storage:', r.error);
+        }).catch(function (e) { console.warn('Gagal hapus file Supabase Storage:', e); });
+      }
       var fbImageCache = {};
       function storeImageAnywhere(dataUrl, kind) {
         var id = uid('im');
+        if (useSupaAuth() && SUPA.client) {
+          var spath = kind + '/' + id + '.jpg';
+          return uploadImageToSupa(dataUrl, spath).catch(function (err) {
+            console.warn('Supabase Storage upload gagal, coba Firebase:', err);
+            if (FB.storage) return uploadImageToStorage(dataUrl, kind + '/' + id + '.jpg').then(function (url) {
+              return { storagePath: kind + '/' + id + '.jpg', url: url };
+            });
+            throw err;
+          });
+        }
         if (FB.storage) {
           var path = kind + '/' + id + '.jpg';
           return uploadImageToStorage(dataUrl, path).then(function (url) {
@@ -5661,7 +5698,8 @@
       }
       function deleteStoredImage(obj) {
         if (!obj) return;
-        if (obj.storagePath) deleteStorageFile(obj.storagePath);
+        if (obj.supa) deleteSupaFile(obj);
+        else if (obj.storagePath) deleteStorageFile(obj.storagePath);
         if (obj.imgDoc) deleteImageDoc(obj.imgDoc);
       }
       function onFirebaseImageReady() {
@@ -8676,7 +8714,7 @@
           ...(hasPerm('roles.manage') ? [['roles', 'Role & Akses']] : []),
           ...(hasPerm('privacy.manage') ? [['privasi', 'Privasi & Publik']] : []),
           ...(can.viewAudit() ? [['audit', 'Riwayat Aktivitas']] : []),
-          ...(can.isAdmin() ? [['firebase', 'Database Firebase'], ['cadangan', 'Cadangan Data']] : [])
+          ...(can.isAdmin() ? [['firebase', 'Sinkronisasi Cloud'], ['cadangan', 'Cadangan Data']] : [])
         ];
         var banner = '';
         if (currentUser.role === 'member') {
@@ -9294,30 +9332,13 @@
           + '</div>';
       }
       function renderManFirebase() {
-        var saved = loadFbConfig();
-        var cfgStr = saved && saved.config ? JSON.stringify(saved.config, null, 2) : '';
-        var colName = (saved && saved.collection) || FB.collection || 'paguyuban_v2';
-        var dis = can.editPengaturan() ? '' : ' disabled';
-        var migDefs = [
-          ['iuranPayments', 'Iuran'], ['anggota', 'Anggota'], ['kasPengeluaran', 'Kas'], ['financialTransactions', 'Transaksi'],
-          ['kegiatanTriwulan', 'Kegiatan'], ['anjangsana', 'Anjangsana'], ['users', 'Akun'], ['aturan', 'Aturan'], ['arisan', 'Arisan'], ['silsilah', 'Silsilah'], ['auditLog', 'Riwayat']
-        ];
-        var migButtons = migDefs.filter(function (d) { return FB.itemMode[d[0]] !== 'items'; }).map(function (d) {
-          return '<button type="button" class="btn" data-act="migrate-slice" data-key="' + d[0] + '">Migrasi ' + d[1] + '</button>';
-        }).join('');
-
-        var selectedDb = loadDbProvider();
         var supaSaved = loadSupaConfig();
         var supaUrl = supaSaved ? supaSaved.url : '';
         var supaKey = supaSaved ? supaSaved.anonKey : '';
-        var dbChoice = '<div class="panel-head" style="margin-bottom:12px"><div><h3 style="margin:0">Pilih Database</h3><p id="dbProviderInfo" style="margin:4px 0 0;color:var(--mute);font-size:14px">Pilihan sementara disimpan di browser. Firebase tetap menjadi database aktif sampai migrasi selesai.</p></div></div>'
-          + '<div class="row2" style="gap:10px;margin-bottom:14px">'
-          + '  <label style="display:flex;align-items:center;gap:10px;padding:12px;border:1px solid var(--line);border-radius:12px"><input type="radio" name="dbProvider" id="dbProviderFirebase" value="firebase"' + (selectedDb === 'firebase' ? ' checked' : '') + '> <b>Firebase Realtime Database</b></label>'
-          + '  <label style="display:flex;align-items:center;gap:10px;padding:12px;border:1px solid var(--line);border-radius:12px"><input type="radio" name="dbProvider" id="dbProviderSupabase" value="supabase"' + (selectedDb === 'supabase' ? ' checked' : '') + '> <b>Supabase</b></label>'
-          + '</div>';
+        var dis = can.editPengaturan() ? '' : ' disabled';
 
-        var supaPanel = '<div class="panel">'
-          + '  <div class="panel-head"><div><h2>Koneksi Database Supabase</h2><p style="margin:0;color:var(--mute);font-size:14px">Backend baru hasil migrasi. Masih tahap persiapan — data belum dialihkan dari Firebase.</p></div>'
+        return '<div class="panel">'
+          + '  <div class="panel-head"><div><h2>Koneksi Database Supabase</h2><p style="margin:0;color:var(--mute);font-size:14px">Backend utama aplikasi. Data tersinkron otomatis antar perangkat yang login.</p></div>'
           + '  <span id="supaStatusPill" class="sync-pill' + (SUPA.status === 'cloud' ? ' cloud' : SUPA.status === 'error' ? ' err' : '') + '"><span class="sync-dot"></span> ' + esc(SUPA.msg) + '</span></div>'
           + (!can.editPengaturan() ? '<div class="info-banner warn">Hanya Admin yang dapat mengubah konfigurasi Supabase.</div>' : '')
           + '  <form id="supaForm">'
@@ -9335,42 +9356,6 @@
             : '')
           + '  </form>'
           + '</div>';
-
-        return '<div class="panel">'
-          + dbChoice
-          + '  <div class="panel-head"><div><h2>Koneksi Database Firebase</h2><p style="margin:0;color:var(--mute);font-size:14px">Hubungkan aplikasi ke Firebase Realtime Database (RTDB) agar data silsilah, anggota, iuran &amp; arisan tersinkron online antar perangkat.</p></div>'
-          + '  <span class="' + ($('#cloudPill') ? $('#cloudPill').className : 'sync-pill') + '"><span class="sync-dot"></span> ' + esc(FB.msg) + '</span></div>'
-          + (!can.editPengaturan() ? '<div class="info-banner warn">Hanya Admin yang dapat mengubah konfigurasi Firebase.</div>' : '')
-          + '  <form id="fbForm">'
-          + '    <div class="fld"><label for="fb_col">Nama Root Realtime Database</label><input id="fb_col" value="' + esc(colName) + '" placeholder="paguyuban_v2"' + dis + '></div>'
-          + '    <div class="fld"><label for="fb_cfg">Tempel firebaseConfig (JSON atau objek JS dari Firebase Console)</label>'
-          + '      <textarea id="fb_cfg" class="json" placeholder=\'{\n  "apiKey": "AIza...",\n  "authDomain": "proyek-anda.firebaseapp.com",\n  "projectId": "proyek-anda",\n  "storageBucket": "proyek-anda.appspot.com",\n  "messagingSenderId": "123456",\n  "appId": "1:123456:web:abc"\n}\'' + dis + '>' + esc(cfgStr) + '</textarea>'
-          + '    </div>'
-          + '    <div class="err" id="fbErr"></div>'
-          + (can.editPengaturan()
-            ? '<div style="display:flex;flex-wrap:wrap;gap:8px">'
-            + '  <button type="submit" class="btn pri">Simpan &amp; Hubungkan Firebase</button>'
-            + '  <button type="button" class="btn" data-act="fb-push">Unggah Data Lokal ke Firebase</button>'
-            + '  <button type="button" class="btn" data-act="fb-pull">Ambil Data dari Firebase</button>'
-            + migButtons
-            + '  <button type="button" class="btn danger" data-act="fb-disconnect">Putuskan / Mode Lokal</button>'
-            + '</div>'
-            : '')
-          + '  </form>'
-          + '</div>'
-          + '<div class="panel">'
-          + '  <h3>Panduan Singkat Setup Firebase Realtime Database</h3>'
-          + '  <ol style="margin:8px 0 12px;padding-left:20px;font-size:14px">'
-          + '    <li>Buka <a href="https://console.firebase.google.com/" target="_blank" rel="noopener">Firebase Console</a>, buat proyek baru (misal <b>paguyuban-keluarga</b>).</li>'
-          + '    <li>Tambahkan aplikasi Web (ikon <code>&lt;/&gt;</code>) lalu salin objek <code>firebaseConfig</code>.</li>'
-          + '    <li>Pastikan <code>firebaseConfig</code> memuat <code>"databaseURL": "https://&lt;proyek&gt;-default-rtdb.&lt;region&gt;.firebasedatabase.app"</code>; buat instance <b>Realtime Database</b> di Firebase Console bila belum ada.</li>'
-          + '    <li>Publish <code>database.rules.json</code> di menu Realtime Database &rarr; Rules.</li>'
-          + '    <li>Tempel <code>firebaseConfig</code> di kolom atas, lalu klik <b>Simpan &amp; Hubungkan Firebase</b>, kemudian klik <b>Unggah Data Lokal ke Firebase</b> untuk pengisian awal.</li>'
-          + '    <li>Jika ingin di-host online untuk semua anggota, salin kode konfigurasi di bawah ini ke variabel <code>DEFAULT_FIREBASE_CONFIG</code> di file HTML lalu deploy ke <b>Firebase Hosting</b>.</li>'
-          + '  </ol>'
-          + '  <div class="code-box">' + esc('{\n  "rules": {\n    "paguyuban_v2": { ".read": "auth != null", ".write": "auth != null" }\n  }\n}') + '</div>'
-          + '</div>'
-          + supaPanel;
       }
 
       /* ==================== CADANGAN DATA (ADMIN) ==================== */
