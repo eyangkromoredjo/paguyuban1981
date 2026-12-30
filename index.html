@@ -4105,8 +4105,12 @@
       var DB_PROVIDER_KEY = 'paguyuban-db-provider-v1';
       var SUPA_CFG_KEY = 'paguyuban-supabase-config-v1';
       var SESSION_KEY = 'paguyuban-session-v2';
-      // OPSIONAL: konfigurasi Supabase permanen (isi { url, anonKey } untuk default).
-      var DEFAULT_SUPABASE_CONFIG = null;
+      // Konfigurasi Supabase permanen — anon key bersifat publik-aman
+      // (keamanan data dijaga RLS, bukan kerahasiaan key).
+      var DEFAULT_SUPABASE_CONFIG = {
+        url: 'https://thfxlfusgcoiljmrocle.supabase.co',
+        anonKey: 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InRoZnhsZnVzZ2NvaWxqbXJvY2xlIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTg1MTk3NDcsImV4cCI6MjExNDA5NTc0N30.SJBj-2FLPaF91vfaz2Ul-bV7uO1eK8bvAuJ8pK-7SKE'
+      };
       var SUPA = { enabled: false, client: null, cfg: null, status: 'local', msg: 'Mode Lokal' };
       var DEFAULT_PAGUYUBAN_NAME = 'PAGUYUBAN KELUARGA EYANG KROMOREDJO';
 
@@ -4123,7 +4127,7 @@
 
       // Stempel build — WAJIB diubah setiap rilis agar mudah dibedakan di layar
       // login (format: 'YYYY-MM-DD HH:mm').
-      var APP_BUILD = '2026-12-30 16:50';
+      var APP_BUILD = '2026-12-30 17:15';
 
       var $ = function (s) { return document.querySelector(s); };
       var $$ = function (s) { return document.querySelectorAll(s); };
